@@ -1,35 +1,74 @@
+import os
+
+os.environ["NO_PROXY"] = "localhost,127.0.0.1,::1"
+os.environ["no_proxy"] = "localhost,127.0.0.1,::1"
+os.environ["STREAMLIT_BROWSER_GATHER_USAGE_STATS"] = "false"
+
+import base64
 import inspect
+import json
 import io
 import math
-import os
 import re
 import tempfile
 import urllib.parse
 import urllib.request
+from datetime import datetime
 import zipfile
 from typing import List, Optional, Tuple
 
-import cv2
-import numpy as np
-import pandas as pd
-import pillow_heif
-import rawpy
-import streamlit as st
-import streamlit.components.v1 as components
-from PIL import Image, ImageDraw, ImageOps
-from skimage.segmentation import find_boundaries, slic
-from streamlit_drawable_canvas import st_canvas
-from streamlit_image_coordinates import streamlit_image_coordinates
+try:
+    import cv2
+    import numpy as np
+    import pandas as pd
+    from PIL import Image, ImageDraw, ImageOps
+    from skimage.segmentation import find_boundaries, slic
+    import streamlit as st
+    import streamlit.components.v1 as components
+except Exception as _imp_err:
+    import glob
+    import subprocess
+    import sys
+    import traceback
+
+    if isinstance(_imp_err, ModuleNotFoundError) and os.name == "nt" and not os.environ.get("STRAWBERRY_RELAUNCHED"):
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        candidates = sorted(
+            glob.glob(os.path.join(local_app, "Programs", "Python", "Python*", "python.exe")),
+            reverse=True,
+        )
+        for py_exe in candidates:
+            if os.path.normcase(py_exe) == os.path.normcase(sys.executable):
+                continue
+            chk = subprocess.run(
+                [py_exe, "-c", "import streamlit, skimage, cv2"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if chk.returncode == 0:
+                env = os.environ.copy()
+                env["STRAWBERRY_RELAUNCHED"] = "1"
+                res = subprocess.run([py_exe, os.path.abspath(__file__)] + sys.argv[1:], env=env)
+                sys.exit(res.returncode)
+
+    print("起動エラーが発生しました。使用中のPython:", sys.executable)
+    traceback.print_exc()
+    input("\nEnterキーを押すと閉じます...")
+    sys.exit(1)
+try:
+    import pillow_heif
+except ImportError:
+    pillow_heif = None
+
+try:
+    import rawpy
+except ImportError:
+    rawpy = None
 
 # HEIC/HEIFサポートおよびデコンプレッションボム対策
-pillow_heif.register_heif_opener()
+if pillow_heif is not None:
+    pillow_heif.register_heif_opener()
 Image.MAX_IMAGE_PIXELS = 100_000_000
-
-st.set_page_config(
-    page_title="NDVI解析 & セグメンテーションアプリ",
-    page_icon="🍓",
-    layout="wide",
-)
 
 # 定数設定
 DISPLAY_WIDTH = 600
@@ -38,6 +77,12 @@ WORK_MAX_SIDE = 1024
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024   # 100 MB
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 ALLOWED_URL_HOSTS = {"raw.githubusercontent.com"}
+
+SCALE_UNIT_TO_CM = {
+    "cm": 1.0,
+    "mm": 0.1,
+    "m": 100.0,
+}
 
 SAMPLE_SEG_NAME = "IMG_3715.jpg"
 SAMPLE_SEG_URL = "https://raw.githubusercontent.com/yasaibusisetuengei/plant-level-analysis-of-strawberry/main/IMG_3715.jpg"
@@ -294,8 +339,248 @@ def get_hue_wheel_component():
     return components.declare_component("hue_wheel_v2", path=comp_dir)
 
 
-hue_wheel_component = get_hue_wheel_component()
 
+
+
+# ------------------------------------------------------------
+# ブラシ描画カスタムコンポーネント (HTML5 Canvas: streamlit-drawable-canvas不要)
+# ------------------------------------------------------------
+BRUSH_CANVAS_HTML = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  body { margin: 0; padding: 0; background: transparent; user-select: none; }
+  .wrap { position: relative; display: inline-block; width: 100%; }
+  canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    cursor: crosshair;
+    touch-action: none;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="c"></canvas>
+  </div>
+<script>
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  let bgImg = new Image();
+  let bgLoaded = false;
+  let lastBgKey = "";
+  let strokes = [];
+  let currentStroke = null;
+  let strokeColor = "#00FF88";
+  let brushWidth = 15;
+
+  function sendMessage(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+  }
+
+  function redraw() {
+    if (!bgLoaded) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bgImg, 0, 0, canvas.width, canvas.height);
+
+    const all = currentStroke ? strokes.concat([currentStroke]) : strokes;
+    for (const s of all) {
+      if (!s.pts || s.pts.length === 0) continue;
+      ctx.save();
+      ctx.strokeStyle = s.color;
+      ctx.fillStyle = s.color;
+      ctx.lineWidth = s.width;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.globalAlpha = 0.75;
+      if (s.pts.length === 1) {
+        ctx.beginPath();
+        ctx.arc(s.pts[0][0], s.pts[0][1], s.width / 2, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(s.pts[0][0], s.pts[0][1]);
+        for (let i = 1; i < s.pts.length; i++) {
+          ctx.lineTo(s.pts[i][0], s.pts[i][1]);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  function updateHeight() {
+    const rect = canvas.getBoundingClientRect();
+    const h = Math.max(120, Math.round(rect.height || canvas.height || 320));
+    sendMessage("streamlit:setFrameHeight", { height: h + 4 });
+  }
+
+  function getPos(e) {
+    const rect = canvas.getBoundingClientRect();
+    const sx = canvas.width / (rect.width || canvas.width);
+    const sy = canvas.height / (rect.height || canvas.height);
+    return [
+      Math.max(0, Math.min(canvas.width - 1, (e.clientX - rect.left) * sx)),
+      Math.max(0, Math.min(canvas.height - 1, (e.clientY - rect.top) * sy)),
+    ];
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (!bgLoaded) return;
+    canvas.setPointerCapture(e.pointerId);
+    currentStroke = { color: strokeColor, width: brushWidth, pts: [getPos(e)] };
+    redraw();
+  });
+
+  canvas.addEventListener("pointermove", (e) => {
+    if (!currentStroke) return;
+    currentStroke.pts.push(getPos(e));
+    redraw();
+  });
+
+  function finishStroke() {
+    if (!currentStroke) return;
+    strokes.push(currentStroke);
+    currentStroke = null;
+    redraw();
+    sendMessage("streamlit:setComponentValue", {
+      value: { strokes: strokes },
+      dataType: "json",
+    });
+  }
+
+  canvas.addEventListener("pointerup", finishStroke);
+  canvas.addEventListener("pointercancel", finishStroke);
+
+  window.addEventListener("message", (event) => {
+    if (event.data && event.data.type === "streamlit:render") {
+      const args = event.data.args || {};
+      if (typeof args.stroke_color === "string") strokeColor = args.stroke_color;
+      if (typeof args.brush_width === "number") brushWidth = args.brush_width;
+
+      const bgKey = String(args.bg_key || "");
+      if (bgKey !== lastBgKey && typeof args.bg_b64 === "string") {
+        lastBgKey = bgKey;
+        strokes = [];
+        currentStroke = null;
+        bgLoaded = false;
+        bgImg = new Image();
+        bgImg.onload = () => {
+          canvas.width = args.width || bgImg.naturalWidth;
+          canvas.height = args.height || bgImg.naturalHeight;
+          bgLoaded = true;
+          redraw();
+          setTimeout(updateHeight, 30);
+        };
+        bgImg.src = "data:image/png;base64," + args.bg_b64;
+      } else {
+        redraw();
+        setTimeout(updateHeight, 30);
+      }
+    }
+  });
+
+  window.addEventListener("resize", updateHeight);
+  sendMessage("streamlit:componentReady", { apiVersion: 1 });
+  sendMessage("streamlit:setFrameHeight", { height: 340 });
+</script>
+</body>
+</html>
+"""
+
+
+@_cache_resource()
+def get_brush_canvas_component():
+    comp_dir = tempfile.mkdtemp(prefix="st_brush_canvas_")
+    os.chmod(comp_dir, 0o700)
+    index_path = os.path.join(comp_dir, "index.html")
+    with open(index_path, "w", encoding="utf-8") as f:
+        f.write(BRUSH_CANVAS_HTML)
+    return components.declare_component("brush_canvas_v1", path=comp_dir)
+
+
+
+
+# ------------------------------------------------------------
+# クリック座標取得カスタムコンポーネント (streamlit-image-coordinates不要)
+# ------------------------------------------------------------
+CLICK_CANVAS_HTML = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  body { margin: 0; padding: 0; background: transparent; user-select: none; }
+  img {
+    display: block;
+    width: 100%;
+    height: auto;
+    cursor: pointer;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+  <img id="img" />
+<script>
+  const img = document.getElementById("img");
+  let lastBgKey = "";
+
+  function sendMessage(type, data) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
+  }
+
+  function updateHeight() {
+    const rect = img.getBoundingClientRect();
+    const h = Math.max(120, Math.round(rect.height || img.naturalHeight || 320));
+    sendMessage("streamlit:setFrameHeight", { height: h + 4 });
+  }
+
+  img.addEventListener("click", (e) => {
+    const rect = img.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const x = Math.max(0, Math.min(rect.width - 1, e.clientX - rect.left));
+    const y = Math.max(0, Math.min(rect.height - 1, e.clientY - rect.top));
+    sendMessage("streamlit:setComponentValue", {
+      value: { x: x, y: y, width: rect.width, height: rect.height, seq: Date.now() },
+      dataType: "json",
+    });
+  });
+
+  window.addEventListener("message", (event) => {
+    if (event.data && event.data.type === "streamlit:render") {
+      const args = event.data.args || {};
+      const bgKey = String(args.bg_key || "");
+      if (bgKey !== lastBgKey && typeof args.bg_b64 === "string") {
+        lastBgKey = bgKey;
+        img.onload = () => setTimeout(updateHeight, 30);
+        img.src = "data:image/png;base64," + args.bg_b64;
+      } else {
+        setTimeout(updateHeight, 30);
+      }
+    }
+  });
+
+  window.addEventListener("resize", updateHeight);
+  sendMessage("streamlit:componentReady", { apiVersion: 1 });
+  sendMessage("streamlit:setFrameHeight", { height: 340 });
+</script>
+</body>
+</html>
+"""
+
+
+@_cache_resource()
+def get_click_canvas_component():
+    comp_dir = tempfile.mkdtemp(prefix="st_click_canvas_")
+    os.chmod(comp_dir, 0o700)
+    index_path = os.path.join(comp_dir, "index.html")
+    with open(index_path, "w", encoding="utf-8") as f:
+        f.write(CLICK_CANVAS_HTML)
+    return components.declare_component("click_canvas_v1", path=comp_dir)
 
 # ------------------------------------------------------------
 # セキュリティ・ファイルI/Oユーティリティ
@@ -332,12 +617,16 @@ def download_url_bytes(url: str) -> bytes:
 def load_repo_or_url_bytes(filename: str, raw_url: str) -> bytes:
     safe_name = os.path.basename(filename)
     app_dir = os.path.dirname(os.path.abspath(__file__))
-    local_path = os.path.abspath(os.path.join(app_dir, safe_name))
-    if os.path.commonpath([app_dir, local_path]) == app_dir and os.path.isfile(local_path):
-        if os.path.getsize(local_path) > MAX_DOWNLOAD_BYTES:
-            raise ValueError("ファイルサイズが上限を超えています。")
-        with open(local_path, "rb") as f:
-            return f.read()
+    candidate_paths = [
+        os.path.abspath(os.path.join(app_dir, "sample", safe_name)),
+        os.path.abspath(os.path.join(app_dir, safe_name)),
+    ]
+    for local_path in candidate_paths:
+        if os.path.commonpath([app_dir, local_path]) == app_dir and os.path.isfile(local_path):
+            if os.path.getsize(local_path) > MAX_DOWNLOAD_BYTES:
+                raise ValueError("ファイルサイズが上限を超えています。")
+            with open(local_path, "rb") as f:
+                return f.read()
     return download_url_bytes(raw_url)
 
 
@@ -348,6 +637,8 @@ def load_image_rgb(file_bytes: bytes, filename: str) -> np.ndarray:
 
     ext = os.path.splitext(os.path.basename(filename))[1].lower()
     if ext == ".cr2":
+        if rawpy is None:
+            raise ImportError("CR2ファイルを読み込むには rawpy のインストールが必要です。")
         with tempfile.NamedTemporaryFile(suffix=".cr2", delete=False) as tmp:
             tmp.write(file_bytes)
             tmp_path = tmp.name
@@ -462,23 +753,149 @@ def encode_png(img_array: np.ndarray) -> bytes:
     return buf.getvalue()
 
 
-def freedraw_objs_to_mask(
-    objs: list,
+def compute_scale_cm_per_px(
+    points_orig: List[Tuple[int, int]],
+    known_length: float,
+    unit: str,
+) -> Tuple[Optional[float], Optional[float]]:
+    """元画像座標の2点と既知の長さ・単位から、(2点間px距離, 1pxあたりの長さcm/px) を返す。"""
+    if len(points_orig) != 2 or known_length <= 0:
+        return None, None
+    (x1, y1), (x2, y2) = points_orig
+    px_dist = math.hypot(x2 - x1, y2 - y1)
+    if px_dist <= 0:
+        return 0.0, None
+    length_cm = float(known_length) * SCALE_UNIT_TO_CM.get(unit, 1.0)
+    return px_dist, length_cm / px_dist
+
+
+def build_scale_info_text(
+    ndvi_size: Tuple[int, int],
+    scale_points: List[Tuple[int, int]],
+    known_length: float,
+    scale_unit: str,
+    cm_per_px_base: Optional[float],
+    scale_ref_size: Optional[Tuple[int, int]],
+    effective_cm_per_px: Optional[float],
+    valid_crop_count: int,
+    total_area_cm2: Optional[float],
+) -> str:
+    """適用されたスケール情報をまとめたテキストファイルを生成する。"""
+    ndvi_w, ndvi_h = ndvi_size
+    lines = [
+        "=== イチゴ株検出・NDVI解析 スケール情報 ===",
+        f"出力日時: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"解析画像サイズ: {ndvi_w} x {ndvi_h} px",
+        f"検出株数: {valid_crop_count} 株",
+        "",
+    ]
+    if effective_cm_per_px is not None and cm_per_px_base is not None:
+        ref_w, ref_h = scale_ref_size if scale_ref_size is not None else (ndvi_w, ndvi_h)
+        resized_corrected = (scale_ref_size is not None and scale_ref_size != (ndvi_w, ndvi_h))
+        lines.append("スケール設定: 設定済み")
+        lines.append(f"スケール計測基準画像サイズ: {ref_w} x {ref_h} px")
+        if len(scale_points) == 2:
+            (x1, y1), (x2, y2) = scale_points
+            px_dist = math.hypot(x2 - x1, y2 - y1)
+            lines.append(f"計測点A (基準画像座標): ({x1}, {y1}) px")
+            lines.append(f"計測点B (基準画像座標): ({x2}, {y2}) px")
+            lines.append(f"2点間距離: {px_dist:.2f} px")
+            lines.append(f"入力実長: {float(known_length):.3f} {scale_unit}")
+        lines.append(
+            f"基準画像の1ピクセルの長さ: {cm_per_px_base:.6f} cm/px ({cm_per_px_base * 10.0:.5f} mm/px)"
+        )
+        lines.append(f"基準画像の1ピクセルの面積: {cm_per_px_base ** 2:.8f} cm^2/px")
+        lines.append(
+            "解像度補正: あり（幅比で自動補正・同一画角前提）"
+            if resized_corrected
+            else "解像度補正: なし"
+        )
+        lines.append("")
+        lines.append("[解析画像に適用されたスケール]")
+        lines.append(
+            f"1ピクセルの長さ: {effective_cm_per_px:.6f} cm/px ({effective_cm_per_px * 10.0:.5f} mm/px)"
+        )
+        lines.append(f"1ピクセルの面積: {effective_cm_per_px ** 2:.8f} cm^2/px")
+        if total_area_cm2 is not None:
+            lines.append(f"合計葉面積: {total_area_cm2:.2f} cm^2")
+    else:
+        lines.append("スケール設定: 未設定")
+        lines.append(
+            "備考: ① HSVでマスク作成タブでスケールが設定されていないため、株面積(cm²)は未算出です（株面積(px)のみ出力）。"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def draw_scale_overlay(
+    disp_img: np.ndarray,
+    points_orig: List[Tuple[int, int]],
+    orig_size: Tuple[int, int],
+) -> np.ndarray:
+    """表示画像上にスケール計測点(A, B)と接続線を描画する。"""
+    out = disp_img.copy()
+    disp_h, disp_w = out.shape[:2]
+    orig_w, orig_h = orig_size
+    sx = disp_w / float(max(1, orig_w))
+    sy = disp_h / float(max(1, orig_h))
+
+    scaled_pts = []
+    labels = ["A", "B"]
+    colors = [(255, 60, 60), (0, 220, 120)]
+
+    for idx, (ox, oy) in enumerate(points_orig[:2]):
+        dx = int(np.clip(round(ox * sx), 0, disp_w - 1))
+        dy = int(np.clip(round(oy * sy), 0, disp_h - 1))
+        scaled_pts.append((dx, dy))
+
+    if len(scaled_pts) == 2:
+        cv2.line(out, scaled_pts[0], scaled_pts[1], (255, 255, 0), 3, cv2.LINE_AA)
+        cv2.line(out, scaled_pts[0], scaled_pts[1], (20, 20, 20), 1, cv2.LINE_AA)
+
+    for idx, (dx, dy) in enumerate(scaled_pts):
+        col = colors[idx]
+        cv2.circle(out, (dx, dy), 7, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(out, (dx, dy), 5, col, -1, cv2.LINE_AA)
+        cv2.putText(
+            out,
+            labels[idx],
+            (dx + 8, max(16, dy - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (20, 20, 20),
+            3,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            out,
+            labels[idx],
+            (dx + 8, max(16, dy - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            col,
+            2,
+            cv2.LINE_AA,
+        )
+
+    return out
+
+
+def freedraw_strokes_to_mask(
+    strokes: list,
     img_w: int,
     img_h: int,
     scale_x: float,
     scale_y: float,
     default_brush: int,
 ) -> np.ndarray:
-    """st_canvasのjson_dataから安全に座標を検証してboolマスクを生成"""
+    """ブラシコンポーネントのストロークデータからboolマスクを生成"""
     mask_img = Image.new("L", (img_w, img_h), 0)
     draw = ImageDraw.Draw(mask_img)
 
-    for obj in objs[:500]:
-        if not isinstance(obj, dict):
+    for s in strokes[:500]:
+        if not isinstance(s, dict):
             continue
         try:
-            raw_sw = float(obj.get("strokeWidth", default_brush))
+            raw_sw = float(s.get("width", default_brush))
             if not math.isfinite(raw_sw):
                 raw_sw = float(default_brush)
         except (TypeError, ValueError):
@@ -486,30 +903,17 @@ def freedraw_objs_to_mask(
 
         stroke_w = max(1, min(300, int(round(raw_sw * scale_x))))
         r = max(1, stroke_w // 2)
-        pts: List[Tuple[int, int]] = []
-
-        path_data = obj.get("path")
-        if isinstance(path_data, list):
-            for cmd in path_data[:10000]:
-                if isinstance(cmd, (list, tuple)):
-                    nums = []
-                    for v in cmd[1:]:
-                        try:
-                            fv = float(v)
-                            if math.isfinite(fv):
-                                nums.append(fv)
-                        except (TypeError, ValueError):
-                            pass
-                    for j in range(0, len(nums) - 1, 2):
-                        px = int(np.clip(round(nums[j] * scale_x), 0, img_w - 1))
-                        py = int(np.clip(round(nums[j + 1] * scale_y), 0, img_h - 1))
+        pts = []
+        for pt in (s.get("pts") or [])[:10000]:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                try:
+                    fx, fy = float(pt[0]), float(pt[1])
+                    if math.isfinite(fx) and math.isfinite(fy):
+                        px = int(np.clip(round(fx * scale_x), 0, img_w - 1))
+                        py = int(np.clip(round(fy * scale_y), 0, img_h - 1))
                         pts.append((px, py))
-        elif isinstance(path_data, str):
-            nums = [float(x) for x in re.findall(r"[-+]?\d*\.?\d+", path_data)[:20000]]
-            for j in range(0, len(nums) - 1, 2):
-                px = int(np.clip(round(nums[j] * scale_x), 0, img_w - 1))
-                py = int(np.clip(round(nums[j + 1] * scale_y), 0, img_h - 1))
-                pts.append((px, py))
+                except (TypeError, ValueError):
+                    pass
 
         if len(pts) >= 2:
             draw.line(pts, fill=255, width=stroke_w)
@@ -518,20 +922,6 @@ def freedraw_objs_to_mask(
         elif len(pts) == 1:
             px, py = pts[0]
             draw.ellipse([px - r, py - r, px + r, py + r], fill=255)
-        elif "left" in obj and "top" in obj:
-            try:
-                left = float(obj.get("left", 0))
-                top = float(obj.get("top", 0))
-                w = max(1.0, float(obj.get("width", 10)) * float(obj.get("scaleX", 1.0)))
-                h = max(1.0, float(obj.get("height", 10)) * float(obj.get("scaleY", 1.0)))
-                if all(math.isfinite(v) for v in (left, top, w, h)):
-                    x1 = int(np.clip(round(left * scale_x), 0, img_w - 1))
-                    y1 = int(np.clip(round(top * scale_y), 0, img_h - 1))
-                    x2 = int(np.clip(round((left + w) * scale_x), 0, img_w - 1))
-                    y2 = int(np.clip(round((top + h) * scale_y), 0, img_h - 1))
-                    draw.rectangle([min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)], fill=255)
-            except (TypeError, ValueError):
-                pass
 
     return np.array(mask_img, dtype=np.uint8) > 0
 
@@ -609,6 +999,13 @@ def init_state():
         "sp_n_segments": 250,
         "sp_compactness": 10.0,
         "sp_show_boundaries": True,
+        "scale_points": [],
+        "last_scale_click": None,
+        "cm_per_px": None,
+        "scale_ref_size": None,
+        "scale_length": 10.0,
+        "scale_unit": "cm",
+        "scale_canvas_ver": 0,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -618,8 +1015,13 @@ def init_state():
 # ------------------------------------------------------------
 # 各タブのUI描画関数
 # ------------------------------------------------------------
-def render_tab1_hsv(img_rgb: np.ndarray, file_key: str) -> Tuple[int, int, int]:
+def render_tab1_hsv(
+    img_rgb: np.ndarray,
+    file_key: str,
+    orig_size: Tuple[int, int],
+) -> Tuple[int, int, int]:
     img_h, img_w = img_rgb.shape[:2]
+    orig_w, orig_h = orig_size
     col1_ctrl, col1_view = st.columns([1, 2])
 
     with col1_ctrl:
@@ -639,7 +1041,7 @@ def render_tab1_hsv(img_rgb: np.ndarray, file_key: str) -> Tuple[int, int, int]:
         selected_mask_color = MASK_DISPLAY_COLORS[mask_color_name]
 
         st.markdown("**H (色相) 範囲**（色相環のハンドルまたは範囲をドラッグ）")
-        wheel_val = hue_wheel_component(
+        wheel_val = get_hue_wheel_component()(
             h_min=st.session_state.h_min,
             h_max=st.session_state.h_max,
             sync_id=st.session_state.wheel_sync_id,
@@ -674,6 +1076,11 @@ def render_tab1_hsv(img_rgb: np.ndarray, file_key: str) -> Tuple[int, int, int]:
             st.session_state.last_click = None
             st.session_state.sp_canvas_ver += 1
             st.session_state.sp_draw_objs = []
+            st.session_state.scale_points = []
+            st.session_state.last_scale_click = None
+            st.session_state.cm_per_px = None
+            st.session_state.scale_ref_size = None
+            st.session_state.scale_canvas_ver += 1
         elif st.session_state.work_mask is None or st.session_state.work_mask.shape != (img_h, img_w):
             st.session_state.work_mask = hsv_mask.copy()
             st.session_state.last_click = None
@@ -699,6 +1106,106 @@ def render_tab1_hsv(img_rgb: np.ndarray, file_key: str) -> Tuple[int, int, int]:
             st.session_state.sp_canvas_ver += 1
             st.session_state.sp_draw_objs = []
             st.success("HSVマスクを「②スーパーピクセルで修正」に反映しました。")
+
+    st.divider()
+    with st.expander("📏 スケール設定（1ピクセルの大きさ算出・実面積 cm² 用）", expanded=True):
+        sc_ctrl, sc_view = st.columns([1, 2])
+        with sc_ctrl:
+            st.markdown(
+                "画像内の既知の長さ（定規・基準テープなど）の両端を、右の画像上で **2点（A → B）クリック** してください。"
+            )
+            sc_len_col, sc_unit_col = st.columns([2, 1])
+            with sc_len_col:
+                known_len = st.number_input(
+                    "スケール（A–B間）の実長",
+                    min_value=0.001,
+                    value=float(st.session_state.scale_length),
+                    step=0.5,
+                    format="%.3f",
+                    key="scale_length_input",
+                )
+            with sc_unit_col:
+                unit_options = list(SCALE_UNIT_TO_CM.keys())
+                scale_unit = st.selectbox(
+                    "単位",
+                    unit_options,
+                    index=unit_options.index(st.session_state.scale_unit)
+                    if st.session_state.scale_unit in unit_options
+                    else 0,
+                    key="scale_unit_select",
+                )
+            st.session_state.scale_length = float(known_len)
+            st.session_state.scale_unit = scale_unit
+
+            btn_c1, btn_c2 = st.columns(2)
+            with btn_c1:
+                if st.button("直前の点を消す", use_container_width=True, disabled=len(st.session_state.scale_points) == 0):
+                    st.session_state.scale_points.pop()
+                    st.session_state.cm_per_px = None
+                    st.session_state.scale_ref_size = None
+                    st.session_state.scale_canvas_ver += 1
+                    st.rerun()
+            with btn_c2:
+                if st.button("スケールをリセット", use_container_width=True, disabled=len(st.session_state.scale_points) == 0 and st.session_state.cm_per_px is None):
+                    st.session_state.scale_points = []
+                    st.session_state.cm_per_px = None
+                    st.session_state.scale_ref_size = None
+                    st.session_state.scale_canvas_ver += 1
+                    st.rerun()
+
+            pts = st.session_state.scale_points
+            if len(pts) == 0:
+                st.info("点A（1点目）をクリックしてください。")
+            elif len(pts) == 1:
+                st.info(f"点A: ({pts[0][0]}, {pts[0][1]}) px — 次は点B（2点目）をクリックしてください。")
+            elif len(pts) == 2:
+                px_dist, cm_per_px = compute_scale_cm_per_px(pts, known_len, scale_unit)
+                if cm_per_px is not None and px_dist is not None:
+                    st.session_state.cm_per_px = cm_per_px
+                    st.session_state.scale_ref_size = (orig_w, orig_h)
+                    st.success(
+                        f"**算出結果（元画像 {orig_w}×{orig_h} px 基準）**\n\n"
+                        f"- 2点間距離: **{px_dist:.2f} px**\n"
+                        f"- 1 px の長さ: **{cm_per_px:.5f} cm/px**（{cm_per_px * 10.0:.4f} mm/px）\n"
+                        f"- 1 px² の面積: **{cm_per_px ** 2:.6f} cm²/px**"
+                    )
+                    st.caption("この値は「③ 株の範囲指定・NDVI解析」の株面積(cm²)算出に自動反映されます。別の場所を選ぶには「リセット」または次の点をクリックしてください。")
+                else:
+                    st.session_state.cm_per_px = None
+                    st.session_state.scale_ref_size = None
+                    st.warning("異なる2点をクリックしてください（2点間の距離が 0 px です）。")
+
+        with sc_view:
+            scale_disp_base, _ = resize_for_display(img_rgb, DISPLAY_WIDTH)
+            scale_disp = draw_scale_overlay(scale_disp_base, st.session_state.scale_points, (orig_w, orig_h))
+            sc_disp_h, sc_disp_w = scale_disp.shape[:2]
+            scale_b64 = base64.b64encode(encode_png(scale_disp)).decode("ascii")
+            pts_sig = "_".join(f"{x},{y}" for x, y in st.session_state.scale_points)
+            scale_bg_key = f"scale_{file_key}_{st.session_state.scale_canvas_ver}_{pts_sig}"
+
+            scale_coords = get_click_canvas_component()(
+                bg_b64=scale_b64,
+                bg_key=scale_bg_key,
+                key="hsv_scale_click_canvas",
+            )
+            if isinstance(scale_coords, dict) and "x" in scale_coords and "y" in scale_coords:
+                click_sig = scale_coords.get("seq", (scale_coords["x"], scale_coords["y"]))
+                if st.session_state.last_scale_click != click_sig:
+                    st.session_state.last_scale_click = click_sig
+
+                    rendered_w = max(1, float(scale_coords.get("width", sc_disp_w)))
+                    rendered_h = max(1, float(scale_coords.get("height", sc_disp_h)))
+                    orig_x = int(np.clip(round(scale_coords["x"] * orig_w / rendered_w), 0, orig_w - 1))
+                    orig_y = int(np.clip(round(scale_coords["y"] * orig_h / rendered_h), 0, orig_h - 1))
+
+                    if len(st.session_state.scale_points) >= 2:
+                        st.session_state.scale_points = [(orig_x, orig_y)]
+                        st.session_state.cm_per_px = None
+                        st.session_state.scale_ref_size = None
+                    else:
+                        st.session_state.scale_points.append((orig_x, orig_y))
+                    st.session_state.scale_canvas_ver += 1
+                    st.rerun()
 
     return selected_mask_color
 
@@ -788,28 +1295,29 @@ def render_tab2_superpixel(
 
         if edit_method == "直接描いて修正（ブラシ）":
             stroke_col = "#00FF88" if brush_action == "追加" else "#FF3333"
-            sp_draw_res = st_canvas(
-                fill_color="rgba(0, 0, 0, 0)",
-                stroke_width=brush_size,
+            bg_b64 = base64.b64encode(encode_png(disp_img)).decode("ascii")
+            bg_key = f"{st.session_state.sp_canvas_ver}_{n_segments}_{int(show_boundaries)}_{selected_mask_color}"
+
+            brush_res = get_brush_canvas_component()(
+                bg_b64=bg_b64,
+                bg_key=bg_key,
+                width=int(disp_w),
+                height=int(disp_h),
                 stroke_color=stroke_col,
-                background_image=Image.fromarray(disp_img),
-                update_streamlit=True,
-                drawing_mode="freedraw",
-                width=disp_w,
-                height=disp_h,
-                key=f"sp_draw_canvas_{st.session_state.sp_canvas_ver}",
+                brush_width=int(brush_size),
+                key=f"sp_brush_canvas_{st.session_state.sp_canvas_ver}",
             )
 
-            if sp_draw_res.json_data is not None and "objects" in sp_draw_res.json_data:
-                st.session_state.sp_draw_objs = sp_draw_res.json_data["objects"]
+            if isinstance(brush_res, dict) and isinstance(brush_res.get("strokes"), list):
+                st.session_state.sp_draw_objs = brush_res["strokes"]
 
             if apply_brush_clicked:
-                objs = st.session_state.get("sp_draw_objs", [])
-                if len(objs) > 0:
+                strokes = st.session_state.get("sp_draw_objs", [])
+                if len(strokes) > 0:
                     changed = False
-                    for obj in objs:
-                        stroke_work = freedraw_objs_to_mask(
-                            [obj],
+                    for s in strokes:
+                        stroke_work = freedraw_strokes_to_mask(
+                            [s],
                             img_w,
                             img_h,
                             img_w / float(disp_w),
@@ -824,7 +1332,7 @@ def render_tab2_superpixel(
                         else:
                             target_region = stroke_work
 
-                        obj_col = str(obj.get("stroke", "")).upper()
+                        obj_col = str(s.get("color", "")).upper()
                         if obj_col == "#00FF88":
                             st.session_state.work_mask[target_region] = True
                         elif obj_col == "#FF3333":
@@ -842,13 +1350,15 @@ def render_tab2_superpixel(
                 else:
                     st.warning("編集画面にブラシで描画してから「編集画面に適用」を押してください。")
         else:
-            coord_kwargs = {"key": "sp_canvas"}
-            if "use_column_width" in inspect.signature(streamlit_image_coordinates).parameters:
-                coord_kwargs["use_column_width"] = "always"
-
-            coords = streamlit_image_coordinates(Image.fromarray(disp_img), **coord_kwargs)
-            if coords is not None:
-                click_sig = (coords["x"], coords["y"], brush_radius, n_segments)
+            click_b64 = base64.b64encode(encode_png(disp_img)).decode("ascii")
+            click_key = f"{st.session_state.sp_canvas_ver}_{n_segments}_{compactness}_{int(show_boundaries)}_{selected_mask_color}_{int(np.sum(st.session_state.work_mask))}"
+            coords = get_click_canvas_component()(
+                bg_b64=click_b64,
+                bg_key=click_key,
+                key="sp_click_canvas",
+            )
+            if isinstance(coords, dict) and "x" in coords and "y" in coords:
+                click_sig = coords.get("seq", (coords["x"], coords["y"]))
                 if st.session_state.last_click != click_sig:
                     st.session_state.last_click = click_sig
 
@@ -949,6 +1459,31 @@ def render_tab3_ndvi(
                 ).astype(bool)
             else:
                 analysis_mask = export_mask
+
+    # ①タブで算出したスケール (cm/px) の取得と解像度補正
+    cm_per_px_base: Optional[float] = st.session_state.get("cm_per_px")
+    scale_ref_size: Optional[Tuple[int, int]] = st.session_state.get("scale_ref_size")
+    effective_cm_per_px: Optional[float] = None
+    if cm_per_px_base is not None and cm_per_px_base > 0:
+        if scale_ref_size is not None and scale_ref_size != (ndvi_w, ndvi_h):
+            ref_w, _ = scale_ref_size
+            effective_cm_per_px = cm_per_px_base * (ref_w / float(max(1, ndvi_w)))
+        else:
+            effective_cm_per_px = cm_per_px_base
+
+    if effective_cm_per_px is not None:
+        msg = (
+            f"📏 適用スケール: **1 px = {effective_cm_per_px:.5f} cm**（{effective_cm_per_px * 10.0:.4f} mm）"
+            f" ／ **1 px² = {effective_cm_per_px ** 2:.6f} cm²**"
+        )
+        if scale_ref_size is not None and scale_ref_size != (ndvi_w, ndvi_h):
+            msg += (
+                f"\n\n※ スケール計測画像（{scale_ref_size[0]}×{scale_ref_size[1]} px）と"
+                f"解析画像（{ndvi_w}×{ndvi_h} px）の解像度が異なるため、幅比で自動補正しています（同一画角であることが前提）。"
+            )
+        st.info(msg)
+    else:
+        st.caption("※ ① HSVでマスク作成タブ下部の「スケール設定」で2点を指定すると、株面積(cm²)も自動計算・出力されます。")
 
     col_s1, col_s2 = st.columns(2)
     with col_s1:
@@ -1091,11 +1626,14 @@ def render_tab3_ndvi(
             plant_pixels = int(np.sum(pmask))
             mean_ndvi_idx = round(float(np.mean(gray_full_ndvi[pmask] / 255.0)), 3) if is_bw_ndvi else None
 
-            results.append({
+            row = {
                 "株ID": sanitize_csv_cell(crop_id),
                 "株面積(px)": plant_pixels,
-                "平均NDVI指標": mean_ndvi_idx,
-            })
+            }
+            if effective_cm_per_px is not None:
+                row["株面積(cm²)"] = round(plant_pixels * (effective_cm_per_px ** 2), 2)
+            row["平均NDVI指標"] = mean_ndvi_idx
+            results.append(row)
 
         annotated_byte_arr = io.BytesIO()
         Image.fromarray(annotated_arr).save(annotated_byte_arr, format="PNG")
@@ -1105,18 +1643,40 @@ def render_tab3_ndvi(
             df_csv = pd.DataFrame(results)
             zip_file.writestr("strawberry_analysis_results.csv", df_csv.to_csv(index=False).encode("utf-8-sig"))
 
+        total_area_cm2_for_txt = (
+            sum(r["株面積(cm²)"] for r in results)
+            if (effective_cm_per_px is not None and len(results) > 0)
+            else None
+        )
+        scale_info_text = build_scale_info_text(
+            ndvi_size=(ndvi_w, ndvi_h),
+            scale_points=list(st.session_state.get("scale_points", [])),
+            known_length=float(st.session_state.get("scale_length", 10.0)),
+            scale_unit=str(st.session_state.get("scale_unit", "cm")),
+            cm_per_px_base=cm_per_px_base,
+            scale_ref_size=scale_ref_size,
+            effective_cm_per_px=effective_cm_per_px,
+            valid_crop_count=len(results),
+            total_area_cm2=total_area_cm2_for_txt,
+        )
+        zip_file.writestr("scale_info.txt", scale_info_text.encode("utf-8-sig"))
+
     valid_crop_count = len(results)
     st.image(annotated_arr, caption=f"株セグメンテーション結果（検出数: {valid_crop_count} 株）", use_container_width=True)
 
     if valid_crop_count > 0:
-        st.success(f"✅ 検出・指定された株の数: **{valid_crop_count} 株**")
+        if effective_cm_per_px is not None:
+            total_area_cm2 = sum(r["株面積(cm²)"] for r in results)
+            st.success(f"✅ 検出・指定された株の数: **{valid_crop_count} 株**（合計葉面積: **{total_area_cm2:.2f} cm²**）")
+        else:
+            st.success(f"✅ 検出・指定された株の数: **{valid_crop_count} 株**")
         st.dataframe(pd.DataFrame(results), use_container_width=True)
     else:
         st.info("株がまだ検出・指定されていません。マスクを作成/アップロードしてください。")
 
     zip_buffer.seek(0)
     st.download_button(
-        label=f"📦 全体画像・CSV・個別セグメンテーション画像（{valid_crop_count}枚）をZIPでダウンロード",
+        label=f"📦 全体画像・CSV・スケール情報TXT・個別セグメンテーション画像（{valid_crop_count}枚）をZIPでダウンロード",
         data=zip_buffer,
         file_name="strawberry_ndvi_analysis_results.zip",
         mime="application/zip",
@@ -1130,9 +1690,15 @@ def render_tab3_ndvi(
 # メインエントリポイント
 # ------------------------------------------------------------
 def main():
+    st.set_page_config(
+        page_title="イチゴ株検出・NDVI解析 & セグメンテーションアプリ",
+        page_icon="🍓",
+        layout="wide",
+    )
+
     init_state()
 
-    st.title("NDVI解析 & セグメンテーションアプリ")
+    st.title("🍓 イチゴ株検出・NDVI解析 & セグメンテーションアプリ")
     st.caption(
         "①HSVと②スーパーピクセルでマスク画像を作成・ダウンロードし、③でNDVI画像とマスク画像を用いた株ごとのセグメンテーション解析が行えます。"
     )
@@ -1166,7 +1732,7 @@ def main():
                 file_bytes = load_repo_or_url_bytes(SAMPLE_SEG_NAME, SAMPLE_SEG_URL)
                 file_name = SAMPLE_SEG_NAME
         except Exception:
-            st.error("サンプル画像の読み込みに失敗しました。")
+            st.error("サンプル画像を読み込めませんでした。オフライン環境では、app.py と同じ階層の sample フォルダに IMG_3715.jpg を配置するか「ファイルをアップロード」をご利用ください。")
             st.stop()
 
     file_key = f"{os.path.basename(file_name)}_{len(file_bytes)}"
@@ -1200,7 +1766,7 @@ def main():
     ])
 
     with tab1:
-        selected_mask_color = render_tab1_hsv(img_rgb, file_key)
+        selected_mask_color = render_tab1_hsv(img_rgb, file_key, (orig_w, orig_h))
 
     if (img_h, img_w) != (orig_h, orig_w):
         export_mask = cv2.resize(
@@ -1222,4 +1788,45 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if st.runtime.exists():
+        main()
+    else:
+        import sys
+        import threading
+        import webbrowser
+        from streamlit.web import cli as stcli
+
+        os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
+        # 初回起動時のEmail入力プロンプトをスキップ
+        cred_dir = os.path.join(os.path.expanduser("~"), ".streamlit")
+        cred_path = os.path.join(cred_dir, "credentials.toml")
+        if not os.path.exists(cred_path):
+            try:
+                os.makedirs(cred_dir, exist_ok=True)
+                with open(cred_path, "w", encoding="utf-8") as cf:
+                    cf.write('[general]\nemail = ""\n')
+            except OSError:
+                pass
+
+        threading.Timer(1.5, lambda: webbrowser.open("http://127.0.0.1:8501")).start()
+
+        sys.argv = [
+            "streamlit",
+            "run",
+            os.path.abspath(__file__),
+            "--server.address=127.0.0.1",
+            "--server.port=8501",
+            "--server.headless=true",
+            "--browser.gatherUsageStats=false",
+        ]
+        try:
+            sys.exit(stcli.main())
+        except SystemExit as e:
+            if e.code not in (0, None):
+                input("エラーが発生しました。Enterキーを押すと閉じます...")
+            raise
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            input("エラーが発生しました。Enterキーを押すと閉じます...")
